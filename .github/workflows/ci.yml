@@ -1,0 +1,205 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [20, 22]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Typecheck with exactOptionalPropertyTypes
+        run: npx tsc --noEmit --exactOptionalPropertyTypes
+
+      - name: Build dual ESM + CJS
+        run: npm run build
+
+      - name: Run tests (including built ESM/CJS export & declaration hygiene tests)
+        run: npm test
+
+      - name: Verify npm package tarball
+        run: npm pack --dry-run
+
+  zod-compat:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        zod-spec: ["zod@^3.24.0", "zod@^4.0.0"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install and build package tarball
+        run: |
+          npm ci
+          npm run build
+          npm pack
+
+      - name: Verify TypeScript (--strict --skipLibCheck false --exactOptionalPropertyTypes) and runtime under ${{ matrix.zod-spec }}
+        run: |
+          TARBALL="$(pwd)/$(ls paymos-trpc-*.tgz | head -n 1)"
+          WORK_DIR="$(mktemp -d)"
+          cd "$WORK_DIR"
+          npm init -y
+          npm pkg set type=module
+          npm install --no-audit --no-fund "$TARBALL" @trpc/server@^11.0.0 @trpc/client@^11.0.0 "${{ matrix.zod-spec }}" typescript@^5.8.0 @types/node@^22.10.0
+          cat <<'EOF' > verify.ts
+          import { initTRPC } from "@trpc/server";
+          import { createTRPCClient, httpBatchLink } from "@trpc/client";
+          import { z } from "zod";
+          import { createPaymosRouter, PaymosClient } from "@paymos/trpc";
+          import {
+            CreateInvoiceInputSchema,
+            CreateWithdrawalInputSchema,
+            CreateRefundInputSchema,
+            PaymosAmountSchema,
+            PAYMOS_FIAT_CURRENCIES,
+            PAYMOS_DEPOSIT_NETWORKS,
+            PAYMOS_WITHDRAWAL_NETWORKS,
+          } from "@paymos/trpc/schemas";
+          import {
+            createPaymosWebhookHandler,
+            PAYMOS_WEBHOOK_EVENTS,
+            PAYMOS_WEBHOOK_EVENT_SET,
+          } from "@paymos/trpc/webhooks";
+
+          const t = initTRPC.create();
+          const customProc = t.procedure.input(CreateInvoiceInputSchema).query(({ input }) => input.currency);
+
+          const paymentClient = new PaymosClient({ apiKey: "pk_test_ci", apiSecret: "sk_test_ci" });
+          const payoutClient = new PaymosClient({ payoutApiKey: "rk_test_ci", payoutApiSecret: "sk_test_ci" });
+          const router = createPaymosRouter(t, {
+            client: paymentClient,
+            payoutClient,
+            enableRefunds: true,
+            enablePayouts: true,
+            enableSandbox: true,
+          });
+          const appRouter = t.router({ paymos: router, custom: customProc });
+          type AppRouter = typeof appRouter;
+          const caller = t.createCallerFactory(appRouter)({});
+
+          type IsAny<T> = 0 extends 1 & T ? true : false;
+          type IsUnknown<T> = unknown extends T ? (IsAny<T> extends true ? false : true) : false;
+          type AssertFalse<T extends false> = T;
+
+          type InvInfer = z.infer<typeof CreateInvoiceInputSchema>;
+          type InvInput = z.input<typeof CreateInvoiceInputSchema>;
+          type InvOutput = z.output<typeof CreateInvoiceInputSchema>;
+
+          const wrappedObj = z.object({ invoice: CreateInvoiceInputSchema });
+          const amtArr = z.array(PaymosAmountSchema);
+          const optInv = z.optional(CreateInvoiceInputSchema);
+          const nullAmt = z.nullable(PaymosAmountSchema);
+          const unionAmt = z.union([PaymosAmountSchema, z.null()]);
+          const recAmt = z.record(z.string(), PaymosAmountSchema);
+
+          const _checks: [
+            AssertFalse<IsAny<InvInfer>>,
+            AssertFalse<IsUnknown<InvInfer>>,
+            AssertFalse<IsAny<InvInput>>,
+            AssertFalse<IsUnknown<InvInput>>,
+            AssertFalse<IsAny<InvOutput>>,
+            AssertFalse<IsUnknown<InvOutput>>,
+            AssertFalse<IsAny<z.infer<typeof wrappedObj>>>,
+            AssertFalse<IsAny<z.infer<typeof amtArr>>>,
+            AssertFalse<IsAny<z.infer<typeof optInv>>>,
+            AssertFalse<IsAny<z.infer<typeof nullAmt>>>,
+            AssertFalse<IsAny<z.infer<typeof unionAmt>>>,
+            AssertFalse<IsAny<z.infer<typeof recAmt>>>,
+          ] = [false, false, false, false, false, false, false, false, false, false, false, false];
+          void _checks;
+
+          const okInvoice: InvInfer = CreateInvoiceInputSchema.parse({
+            project_id: "prj_1",
+            amount: "25.00",
+            currency: "USD",
+            external_order_id: "ord-ci-1",
+          });
+          if (okInvoice.project_id !== "prj_1") throw new Error("parse failed");
+          if (wrappedObj.parse({ invoice: okInvoice }).invoice.currency !== "USD") throw new Error("object failed");
+          if (amtArr.parse(["10.00"]).length !== 1) throw new Error("array failed");
+          if (optInv.parse(undefined) !== undefined) throw new Error("optional failed");
+          if (nullAmt.parse(null) !== null) throw new Error("nullable failed");
+          if (unionAmt.parse("1.50") !== "1.50") throw new Error("union failed");
+          if (recAmt.parse({ usdt: "2.00" }).usdt !== "2.00") throw new Error("record failed");
+
+          const badNear = CreateWithdrawalInputSchema.safeParse({
+            destination_address: "alice.near",
+            network: "NEAR",
+            currency: "USDT",
+            amount: "10.00",
+            external_order_id: "payout-near",
+          });
+          if (badNear.success) throw new Error("NEAR should be rejected");
+
+          const badRefund = CreateRefundInputSchema.safeParse({
+            invoice_id: "inv_1",
+            mode: "full",
+            external_order_id: "ref-1",
+            amount: "1.00",
+          });
+          if (badRefund.success) throw new Error("strict refund should fail");
+
+          if (PAYMOS_FIAT_CURRENCIES.length !== 45) throw new Error("fiat count");
+          if (PAYMOS_DEPOSIT_NETWORKS.length !== 13) throw new Error("deposit net count");
+          if (PAYMOS_WITHDRAWAL_NETWORKS.length !== 11) throw new Error("withdrawal net count");
+          if (PAYMOS_WEBHOOK_EVENTS.length !== 18) throw new Error("webhook events count");
+          if (!PAYMOS_WEBHOOK_EVENT_SET.has("invoice.paid")) throw new Error("webhook set");
+
+          const handler = createPaymosWebhookHandler({ secret: "whsec_ci", onEvent: () => undefined });
+          if (typeof handler !== "function") throw new Error("handler");
+
+          async function negativeTypeChecks() {
+            // @ts-expect-error - bogus input must fail compilation
+            await caller.paymos.invoices.create({ totallyBogus: true });
+            await caller.paymos.withdrawals.create({
+              destination_address: "alice.near",
+              // @ts-expect-error - deposit-only NEAR must fail compilation
+              network: "NEAR",
+              currency: "USDT",
+              amount: "10.00",
+              external_order_id: "wdr-1",
+            });
+            const httpClient = createTRPCClient<AppRouter>({
+              links: [httpBatchLink({ url: "http://127.0.0.1:1" })],
+            });
+            // @ts-expect-error - @trpc/client must reject bogus input
+            await httpClient.paymos.invoices.create.mutate({ totallyBogus: true });
+          }
+          void negativeTypeChecks;
+          console.log("ZOD_COMPAT_PASS");
+          EOF
+          npx tsc --noEmit --strict --skipLibCheck false --exactOptionalPropertyTypes --target ES2022 --lib ES2022,DOM,ESNext.Disposable --module NodeNext --moduleResolution NodeNext verify.ts
+          npx tsc --strict --skipLibCheck false --exactOptionalPropertyTypes --target ES2022 --lib ES2022,DOM,ESNext.Disposable --module NodeNext --moduleResolution NodeNext verify.ts
+          node verify.js
