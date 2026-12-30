@@ -49,6 +49,13 @@ const protectedProcedure = t.procedure.use(({ ctx, next }) => {
   return next({ ctx: { ...ctx, userId: ctx.userId } });
 });
 
+const merchantProcedure = protectedProcedure.use(({ ctx, next }) => {
+  if (ctx.role !== "merchant" && ctx.role !== "finance") {
+    throw new TRPCError({ code: "FORBIDDEN" });
+  }
+  return next();
+});
+
 const financeProcedure = protectedProcedure.use(({ ctx, next }) => {
   if (ctx.role !== "finance") {
     throw new TRPCError({ code: "FORBIDDEN" });
@@ -58,11 +65,12 @@ const financeProcedure = protectedProcedure.use(({ ctx, next }) => {
 
 export const appRouter = t.router({
   paymos: createPaymosRouter(t, {
-    procedure: protectedProcedure,
+    procedure: merchantProcedure,
+    refundProcedure: financeProcedure,
     payoutProcedure: financeProcedure,
     apiKey: process.env.PAYMOS_API_KEY!, // pk_live_* or pk_test_*
     apiSecret: process.env.PAYMOS_API_SECRET!, // sk_live_* or sk_test_*
-    // Opt-in refunds (signed with Payment key pk_*)
+    // Opt-in refunds (signed with Payment key pk_*, restricted via refundProcedure)
     enableRefunds: true,
     // Opt-in payouts & balances (requires separate Payout key rk_* + sk_*)
     enablePayouts: true,

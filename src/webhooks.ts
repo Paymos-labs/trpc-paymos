@@ -570,6 +570,7 @@ export type PaymosWebhookHandlerProblemCode =
   | "missing_signature"
   | "malformed_header"
   | "timestamp_skew"
+  | "environment_mismatch"
   | "payload_too_large"
   | "invalid_utf8"
   | "invalid_json"
@@ -578,7 +579,7 @@ export type PaymosWebhookHandlerProblemCode =
   | "event_in_flight"
   | "webhook_overloaded";
 
-type ProblemStatus = 400 | 401 | 405 | 413 | 500 | 503;
+type ProblemStatus = 400 | 401 | 403 | 405 | 413 | 500 | 503;
 
 interface PublicProblemSpec {
   readonly status: ProblemStatus;
@@ -617,6 +618,12 @@ const PUBLIC_PROBLEMS: Readonly<Record<PaymosWebhookHandlerProblemCode, PublicPr
     title: "Unauthorized",
     code: "timestamp_skew",
     detail: "Webhook timestamp is outside the allowed replay window.",
+  },
+  environment_mismatch: {
+    status: 403,
+    title: "Forbidden",
+    code: "environment_mismatch",
+    detail: "Webhook event environment does not match the signing secret environment.",
   },
   payload_too_large: {
     status: 413,
@@ -781,9 +788,185 @@ export interface PaymosWebhookHandlerContext {
 
 export type PaymosWebhookSecretResolver =
   | string
+  | readonly string[]
   | null
   | undefined
-  | ((request: Request) => string | null | undefined | Promise<string | null | undefined>);
+  | ((
+      request: Request,
+    ) =>
+      | string
+      | readonly string[]
+      | null
+      | undefined
+      | Promise<string | readonly string[] | null | undefined>);
+
+function inferExpectedIsTestFromWebhookSecret(secret: string | null | undefined): boolean | null {
+  if (typeof secret !== "string") {
+    return null;
+  }
+  const trimmed = secret.trim();
+  if (trimmed.startsWith("whsec_live_")) {
+    return false;
+  }
+  if (trimmed.startsWith("whsec_test_")) {
+    return true;
+  }
+  return null;
+}
+
+function collectCandidateWebhookSecrets(
+  secret: string | readonly string[] | null | undefined,
+): string[] | null {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  const add = (value: unknown): boolean => {
+    if (typeof value !== "string" || value.trim() === "") {
+      return false;
+    }
+    if (!seen.has(value)) {
+      seen.add(value);
+      unique.push(value);
+    }
+    return true;
+  };
+  if (typeof secret === "string") {
+    if (!add(secret)) return null;
+  } else if (Array.isArray(secret)) {
+    if (secret.length === 0) return null;
+    for (const item of secret) {
+      if (!add(item)) return null;
+    }
+  } else {
+    return null;
+  }
+  return unique.length > 0 ? unique : null;
+}
+
+type VerifyPaymosWebhookWithMatchedSecretResult =
+  | (Extract<VerifyPaymosWebhookResult, { valid: true }> & { readonly matchedSecret: string })
+  | Extract<VerifyPaymosWebhookResult, { valid: false }>;
+
+function verifyPaymosWebhookWithMatchedSecret(input: {
+  readonly secret: string | readonly string[] | null | undefined;
+  readonly signatureHeader: string | null | undefined;
+  readonly rawBody: string | Uint8Array;
+  readonly nowSeconds?: number | undefined;
+  readonly toleranceSeconds?: number | undefined;
+}): VerifyPaymosWebhookWithMatchedSecretResult {
+  const candidateSecrets = collectCandidateWebhookSecrets(input.secret);
+  if (!candidateSecrets) {
+    return {
+      valid: false,
+      reason: "empty_secret",
+      message: "Webhook signing secret is required.",
+    };
+  }
+
+  const bodyBuf = toBuffer(input.rawBody);
+  if (bodyBuf === null) {
+    return {
+      valid: false,
+      reason: "invalid_body",
+      message: "Webhook rawBody must be a string or Uint8Array.",
+    };
+  }
+
+  const toleranceSeconds = input.toleranceSeconds ?? DEFAULT_WEBHOOK_TOLERANCE_SECONDS;
+  if (
+    !Number.isSafeInteger(toleranceSeconds) ||
+    toleranceSeconds < MIN_WEBHOOK_TOLERANCE_SECONDS ||
+    toleranceSeconds > MAX_WEBHOOK_TOLERANCE_SECONDS
+  ) {
+    return {
+      valid: false,
+      reason: "invalid_tolerance",
+      message: `Replay tolerance must be an integer between ${MIN_WEBHOOK_TOLERANCE_SECONDS} and ${MAX_WEBHOOK_TOLERANCE_SECONDS} seconds.`,
+    };
+  }
+
+  const nowSeconds = input.nowSeconds ?? Math.floor(Date.now() / 1000);
+  if (!Number.isSafeInteger(nowSeconds) || nowSeconds < 0) {
+    return {
+      valid: false,
+      reason: "invalid_timestamp",
+      message: "Reference Unix timestamp must be a non-negative integer.",
+    };
+  }
+
+  if (typeof input.signatureHeader !== "string" || input.signatureHeader.trim() === "") {
+    return {
+      valid: false,
+      reason: "missing_signature",
+      message: `Missing ${PAYMOS_WEBHOOK_SIGNATURE_HEADER} header.`,
+    };
+  }
+
+  const parsed = parsePaymosWebhookSignatureHeader(input.signatureHeader);
+  if (!parsed) {
+    return {
+      valid: false,
+      reason: "malformed_header",
+      message: `Malformed ${PAYMOS_WEBHOOK_SIGNATURE_HEADER} header.`,
+    };
+  }
+
+  const skewSeconds = Math.abs(nowSeconds - parsed.timestamp);
+  if (skewSeconds > toleranceSeconds) {
+    return {
+      valid: false,
+      reason: "timestamp_skew",
+      message: `Webhook timestamp skew (${skewSeconds}s) exceeds the ${toleranceSeconds}s replay window.`,
+      timestamp: parsed.timestamp,
+      skewSeconds,
+    };
+  }
+
+  const candidateBuffers = parsed.signatures.map((hex) =>
+    HEX_64_RE.test(hex) ? Buffer.from(hex, "hex") : null,
+  );
+
+  let matchedIndex = -1;
+  let matchedSignature = "";
+  let matchedSecret = "";
+
+  // Evaluate every (secret, signature) pair in constant time without early exit.
+  for (const secret of candidateSecrets) {
+    const expected = createHmac("sha256", secret)
+      .update(`${parsed.timestamp}.`, "utf8")
+      .update(bodyBuf)
+      .digest();
+    for (let i = 0; i < parsed.signatures.length; i += 1) {
+      const candidate = candidateBuffers[i];
+      if (candidate !== null && candidate !== undefined && candidate.length === expected.length && timingSafeEqual(candidate, expected)) {
+        if (matchedIndex === -1) {
+          matchedIndex = i;
+          matchedSignature = parsed.signatures[i]!.toLowerCase();
+          matchedSecret = secret;
+        }
+      }
+    }
+  }
+
+  if (matchedIndex !== -1) {
+    return {
+      valid: true,
+      timestamp: parsed.timestamp,
+      matchedSignature,
+      matchedIndex,
+      signatureCount: parsed.signatures.length,
+      skewSeconds,
+      matchedSecret,
+    };
+  }
+
+  return {
+    valid: false,
+    reason: "signature_mismatch",
+    message: "Webhook signature did not match payload bytes.",
+    timestamp: parsed.timestamp,
+    skewSeconds,
+  };
+}
 
 export interface CreatePaymosWebhookHandlerOptions<TData = Record<string, unknown>> {
   /** Paymos webhook signing secret (`whsec_*`) or async resolver. Fails closed (`401`) if missing. */
@@ -878,14 +1061,14 @@ export function createPaymosWebhookHandler<TData = Record<string, unknown>>(
     }
 
     // 1. Resolve signing secret fail-closed before reading request body.
-    let resolvedSecret: string | null | undefined;
+    let resolvedSecret: string | readonly string[] | null | undefined;
     try {
       resolvedSecret =
         typeof options.secret === "function" ? await options.secret(request) : options.secret;
     } catch {
       resolvedSecret = undefined;
     }
-    if (typeof resolvedSecret !== "string" || resolvedSecret.trim() === "") {
+    if (!collectCandidateWebhookSecrets(resolvedSecret)) {
       await cancelBodySafely(request);
       return buildProblemResponse("invalid_signature");
     }
@@ -948,7 +1131,7 @@ export function createPaymosWebhookHandler<TData = Record<string, unknown>>(
     }
 
     // 5. Verify HMAC-SHA256 over exact raw bytes with crypto.timingSafeEqual.
-    const verification = verifyPaymosWebhook({
+    const verification = verifyPaymosWebhookWithMatchedSecret({
       secret: resolvedSecret,
       signatureHeader,
       rawBody: rawBytes,
@@ -973,6 +1156,20 @@ export function createPaymosWebhookHandler<TData = Record<string, unknown>>(
         return buildProblemResponse(parseErr.reason);
       }
       return buildProblemResponse("invalid_payload");
+    }
+
+    // 6b. Enforce explicit signing-secret prefix (`whsec_live_` / `whsec_test_`) vs strict boolean
+    //     `data.is_test` strictly BEFORE deduplication acquisition and downstream dispatch.
+    const expectedIsTest = inferExpectedIsTestFromWebhookSecret(verification.matchedSecret);
+    if (expectedIsTest !== null) {
+      const dataObj = event.data as Record<string, unknown>;
+      if (
+        !Object.prototype.hasOwnProperty.call(dataObj, "is_test") ||
+        typeof dataObj.is_test !== "boolean" ||
+        dataObj.is_test !== expectedIsTest
+      ) {
+        return buildProblemResponse("environment_mismatch");
+      }
     }
 
     // 7. Deduplicate on signed event.event_id:
