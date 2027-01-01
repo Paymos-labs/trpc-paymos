@@ -1,6 +1,6 @@
 {
   "name": "@paymos/trpc",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Official Paymos tRPC v11 integration with typed procedures, strict Zod validation, canonical HMAC-SHA256 Merchant API client, and Web Fetch webhook verification.",
   "keywords": [
     "trpc",
