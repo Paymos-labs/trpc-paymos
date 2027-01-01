@@ -117,21 +117,22 @@ export interface CreatePaymosRouterOptions<
   /** Optional `PaymosClient` transport overrides applied when constructing clients from keys. */
   readonly clientOptions?: PaymosClientTransportOptions | undefined;
   /**
-   * Base tRPC procedure used to wrap all Paymos payment procedures.
+   * Required middleware-protected base tRPC procedure used to wrap all Paymos payment procedures
+   * (for example `protectedProcedure = t.procedure.use(authMiddleware)`).
    *
-   * @security Strongly recommended: pass an authenticated `protectedProcedure` in production so
-   * every Paymos invoice/channel mutation runs behind your host app's authentication & RBAC
-   * middleware. Defaults to `t.procedure` when omitted.
+   * @security Fails closed at construction (`PaymosConfigurationError`) if omitted or if raw
+   * unauthenticated `t.procedure` is passed directly.
    */
-  readonly procedure?: PaymosProcedureBuilderLike | undefined;
+  readonly procedure: PaymosProcedureBuilderLike;
   /**
-   * Optional dedicated base procedure for refund procedures (`refunds.*`).
-   * Defaults to `procedure` (or `t.procedure`).
+   * Optional dedicated middleware-protected base procedure for refund procedures (`refunds.*`).
+   * Defaults to `procedure`. Rejects raw `t.procedure` with `PaymosConfigurationError`.
    */
   readonly refundProcedure?: PaymosProcedureBuilderLike | undefined;
   /**
-   * Optional dedicated base procedure for payout & balance procedures (`withdrawals.*`, `balances.*`).
-   * Defaults to `procedure` (or `t.procedure`).
+   * Optional dedicated middleware-protected base procedure for payout & balance procedures
+   * (`withdrawals.*`, `balances.*`). Defaults to `procedure`. Rejects raw `t.procedure` with
+   * `PaymosConfigurationError`.
    */
   readonly payoutProcedure?: PaymosProcedureBuilderLike | undefined;
   /**
@@ -401,12 +402,24 @@ function resolvePayoutClient(
   );
 }
 
+function isProcedureBuilderLike(value: unknown): value is PaymosProcedureBuilderLike {
+  return (
+    (typeof value === "object" || typeof value === "function") &&
+    value !== null &&
+    typeof (value as PaymosProcedureBuilderLike).input === "function" &&
+    typeof (value as PaymosProcedureBuilderLike).query === "function" &&
+    typeof (value as PaymosProcedureBuilderLike).mutation === "function"
+  );
+}
+
 /**
  * Creates a drop-in typed tRPC v11 router for the Paymos Merchant API v1.
  *
  * Security-first defaults:
- * - Pass an authenticated `procedure` (for example `protectedProcedure`) in production so your
- *   host application's authentication and RBAC middleware runs before every Paymos call.
+ * - Requires a middleware-protected `procedure` (for example `protectedProcedure = t.procedure.use(...)`)
+ *   so your host application's authentication and RBAC middleware runs before every Paymos call.
+ *   Omitting `procedure` or passing raw `t.procedure` (including in `refundProcedure` or
+ *   `payoutProcedure`) throws `PaymosConfigurationError`.
  * - Refunds (`enableRefunds`), payouts (`enablePayouts`), and sandbox simulations (`enableSandbox`)
  *   are all **disabled by default** and strictly opt-in.
  * - Enabling payouts requires a separate `PaymosClient` (`payoutClient`) or Payout keypair
@@ -431,6 +444,41 @@ export function createPaymosRouter<
   }
   if (!options || typeof options !== "object") {
     throw new PaymosConfigurationError("createPaymosRouter() options are required.");
+  }
+
+  if (!isProcedureBuilderLike(options.procedure)) {
+    throw new PaymosConfigurationError(
+      "createPaymosRouter() requires a middleware-protected `procedure` (for example `t.procedure.use(authMiddleware)`).",
+    );
+  }
+  if (options.procedure === t.procedure) {
+    throw new PaymosConfigurationError(
+      "createPaymosRouter() rejects raw unauthenticated `t.procedure`. Pass a middleware-wrapped procedure (for example `t.procedure.use(authMiddleware)`).",
+    );
+  }
+  if (options.refundProcedure !== undefined) {
+    if (!isProcedureBuilderLike(options.refundProcedure)) {
+      throw new PaymosConfigurationError(
+        "createPaymosRouter() refundProcedure must be a tRPC procedure builder.",
+      );
+    }
+    if (options.refundProcedure === t.procedure) {
+      throw new PaymosConfigurationError(
+        "createPaymosRouter() rejects raw unauthenticated `t.procedure` for `refundProcedure`. Pass a middleware-wrapped procedure.",
+      );
+    }
+  }
+  if (options.payoutProcedure !== undefined) {
+    if (!isProcedureBuilderLike(options.payoutProcedure)) {
+      throw new PaymosConfigurationError(
+        "createPaymosRouter() payoutProcedure must be a tRPC procedure builder.",
+      );
+    }
+    if (options.payoutProcedure === t.procedure) {
+      throw new PaymosConfigurationError(
+        "createPaymosRouter() rejects raw unauthenticated `t.procedure` for `payoutProcedure`. Pass a middleware-wrapped procedure.",
+      );
+    }
   }
 
   const enableRefunds = options.enableRefunds === true;
@@ -462,7 +510,7 @@ export function createPaymosRouter<
     }
   }
 
-  const baseProcedure = options.procedure ?? t.procedure;
+  const baseProcedure = options.procedure;
   const refundProc = options.refundProcedure ?? baseProcedure;
   const payoutProc = options.payoutProcedure ?? baseProcedure;
 

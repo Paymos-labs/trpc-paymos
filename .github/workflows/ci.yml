@@ -92,11 +92,13 @@ jobs:
           } from "@paymos/trpc/webhooks";
 
           const t = initTRPC.create();
+          const protectedProcedure = t.procedure.use(({ next }) => next());
           const customProc = t.procedure.input(CreateInvoiceInputSchema).query(({ input }) => input.currency);
 
           const paymentClient = new PaymosClient({ apiKey: "pk_test_ci", apiSecret: "sk_test_ci" });
           const payoutClient = new PaymosClient({ payoutApiKey: "rk_test_ci", payoutApiSecret: "sk_test_ci" });
           const router = createPaymosRouter(t, {
+            procedure: protectedProcedure,
             client: paymentClient,
             payoutClient,
             enableRefunds: true,

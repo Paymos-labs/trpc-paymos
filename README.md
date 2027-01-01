@@ -12,7 +12,7 @@ Paymos is a custodial crypto payment processor accepting **4 stablecoins** (`USD
 
 ## Security-First Design
 
-- **Auth-first procedure wrapping:** Pass your app's own `protectedProcedure` (and optional stricter `refundProcedure` / `payoutProcedure`) so authentication and RBAC middleware runs before every Paymos API call.
+- **Mandatory auth-first procedure wrapping:** `procedure` is **required** and must be a middleware-wrapped procedure (such as your app's `protectedProcedure`, plus optional stricter `refundProcedure` / `payoutProcedure`). Omitting `procedure` or passing raw unauthenticated `t.procedure` fails closed at construction with `PaymosConfigurationError`.
 - **Dangerous routes strictly opt-in:** `refunds.*`, `withdrawals.*`, `balances.get`, and all `simulate*` mutations are **excluded by default** at both runtime and the TypeScript type level unless explicitly enabled via `enableRefunds: true`, `enablePayouts: true`, or `enableSandbox: true`.
 - **Payment vs. Payout key boundary:** Enabling `enablePayouts: true` requires a separate `payoutClient` or dedicated `payoutApiKey` / `payoutApiSecret` (`rk_test_*` / `rk_live_*` + `sk_test_*` / `sk_live_*`). Sandbox routes fail closed if live keys (`pk_live_*` / `rk_live_*`) are configured.
 - **Zero secret or upstream body leakage:** `mapPaymosErrorToTRPCError()` maps every `PaymosApiError` HTTP status (`400 -> BAD_REQUEST`, `401 -> UNAUTHORIZED`, `403 -> FORBIDDEN`, `404/410 -> NOT_FOUND`, `409 -> CONFLICT`, `429 -> TOO_MANY_REQUESTS`, `503 -> SERVICE_UNAVAILABLE`, `5xx -> INTERNAL_SERVER_ERROR`) to static client-safe messages without forwarding raw upstream bodies, stack traces, or credentials.
@@ -65,6 +65,7 @@ const financeProcedure = protectedProcedure.use(({ ctx, next }) => {
 
 export const appRouter = t.router({
   paymos: createPaymosRouter(t, {
+    // Required: middleware-wrapped procedure (raw t.procedure is rejected with PaymosConfigurationError)
     procedure: merchantProcedure,
     refundProcedure: financeProcedure,
     payoutProcedure: financeProcedure,

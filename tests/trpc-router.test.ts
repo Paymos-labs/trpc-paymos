@@ -440,8 +440,48 @@ describe("createPaymosRouter() with real @trpc/server v11 & @trpc/client", () =>
   it("keeps refunds, payouts, and sandbox procedures strictly opt-in by default and enforces fail-closed guards", async () => {
     const mock = await startMockPaymosServer();
     const t = initTRPC.context<AppContext>().create();
+    const guardedProcedure = t.procedure.use(({ next }) => next());
+
+    // Omitting procedure or passing raw t.procedure (including refundProcedure/payoutProcedure) MUST fail closed
+    expect(() =>
+      createPaymosRouter(t, {
+        apiKey: "pk_test_default",
+        apiSecret: "sk_test_default",
+        clientOptions: { baseUrl: mock.url, retry: false },
+      } as unknown as Parameters<typeof createPaymosRouter>[1]),
+    ).toThrow(PaymosConfigurationError);
+
+    expect(() =>
+      createPaymosRouter(t, {
+        procedure: t.procedure,
+        apiKey: "pk_test_default",
+        apiSecret: "sk_test_default",
+        clientOptions: { baseUrl: mock.url, retry: false },
+      }),
+    ).toThrow(PaymosConfigurationError);
+
+    expect(() =>
+      createPaymosRouter(t, {
+        procedure: guardedProcedure,
+        refundProcedure: t.procedure,
+        apiKey: "pk_test_default",
+        apiSecret: "sk_test_default",
+        clientOptions: { baseUrl: mock.url, retry: false },
+      }),
+    ).toThrow(PaymosConfigurationError);
+
+    expect(() =>
+      createPaymosRouter(t, {
+        procedure: guardedProcedure,
+        payoutProcedure: t.procedure,
+        apiKey: "pk_test_default",
+        apiSecret: "sk_test_default",
+        clientOptions: { baseUrl: mock.url, retry: false },
+      }),
+    ).toThrow(PaymosConfigurationError);
 
     const defaultRouter = createPaymosRouter(t, {
+      procedure: guardedProcedure,
       apiKey: "pk_test_default",
       apiSecret: "sk_test_default",
       clientOptions: { baseUrl: mock.url, retry: false },
@@ -473,6 +513,7 @@ describe("createPaymosRouter() with real @trpc/server v11 & @trpc/client", () =>
     // enablePayouts without separate payoutClient or payoutApiKey/payoutApiSecret MUST throw
     expect(() =>
       createPaymosRouter(t, {
+        procedure: guardedProcedure,
         apiKey: "pk_test_default",
         apiSecret: "sk_test_default",
         clientOptions: { baseUrl: mock.url },
@@ -490,6 +531,7 @@ describe("createPaymosRouter() with real @trpc/server v11 & @trpc/client", () =>
     });
     expect(() =>
       createPaymosRouter(t, {
+        procedure: guardedProcedure,
         client: dualClient,
         payoutClient: dualClient,
         enablePayouts: true,
@@ -499,6 +541,7 @@ describe("createPaymosRouter() with real @trpc/server v11 & @trpc/client", () =>
     // enableSandbox with live keys MUST fail closed
     expect(() =>
       createPaymosRouter(t, {
+        procedure: guardedProcedure,
         apiKey: "pk_live_prod",
         apiSecret: "sk_live_prod",
         enableSandbox: true,
@@ -508,12 +551,14 @@ describe("createPaymosRouter() with real @trpc/server v11 & @trpc/client", () =>
     // Forged non-PaymosClient objects MUST be rejected (HIGH-4)
     expect(() =>
       createPaymosRouter(t, {
+        procedure: guardedProcedure,
         client: { hasPaymentCredentials: true, keyEnvironment: "test" } as unknown as PaymosClient,
       }),
     ).toThrow(PaymosConfigurationError);
 
     expect(() =>
       createPaymosRouter(t, {
+        procedure: guardedProcedure,
         apiKey: "pk_test_default",
         apiSecret: "sk_test_default",
         clientOptions: { baseUrl: mock.url },
@@ -535,6 +580,7 @@ describe("createPaymosRouter() with real @trpc/server v11 & @trpc/client", () =>
     });
     expect(() =>
       createPaymosRouter(t, {
+        procedure: guardedProcedure,
         client: testPaymentClient,
         payoutClient: livePayoutClient,
         enablePayouts: true,
@@ -543,6 +589,7 @@ describe("createPaymosRouter() with real @trpc/server v11 & @trpc/client", () =>
 
     // clientOptions credential smuggling MUST be ignored (HIGH-4)
     const smuggledRouter = createPaymosRouter(t, {
+      procedure: guardedProcedure,
       apiKey: "pk_test_legit",
       apiSecret: "sk_test_legit",
       clientOptions: {
@@ -844,8 +891,10 @@ describe("createPaymosRouter() with real @trpc/server v11 & @trpc/client", () =>
     });
 
     const t = initTRPC.create();
+    const guardedHttpProcedure = t.procedure.use(({ next }) => next());
     const appRouter = t.router({
       paymos: createPaymosRouter(t, {
+        procedure: guardedHttpProcedure,
         apiKey: "pk_test_http",
         apiSecret: "sk_test_http_secret",
         clientOptions: { baseUrl: mock.url, retry: false },
